@@ -6,7 +6,7 @@ import asyncio
 import subprocess
 import tempfile
 import shutil
-from typing import List, Optional
+from typing import Optional
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, FileResponse
@@ -30,8 +30,6 @@ DEEPGRAM_API_KEY = os.getenv("DEEPGRAM_API_KEY", "").strip()
 
 FFMPEG_EXE = imageio_ffmpeg.get_ffmpeg_exe()
 TEMP_AUDIO_DIR = tempfile.mkdtemp(prefix="khadipai_")
-
-HINDI_DIGITS = str.maketrans("0123456789", "०१२३४५६७८९")
 
 DEFAULT_GALTI = {
     "सरफेसी": "सरफ़ेसी",
@@ -57,6 +55,89 @@ def clean_hindi_text(text: str, custom_terms: Optional[list] = None) -> str:
     res = re.sub(r"\s+([,।?!])", r"\1", res)
     res = re.sub(r"\.(\s|$)", r"।\1", res)
     return res
+
+def extract_video_id(url: str) -> Optional[str]:
+    patterns = [
+        r"(?:v=|\/)([0-9A-Za-z_-]{11}).*",
+        r"(?:youtu\.be\/)([0-9A-Za-z_-]{11})",
+        r"(?:embed\/)([0-9A-Za-z_-]{11})",
+        r"(?:live\/)([0-9A-Za-z_-]{11})",
+        r"(?:shorts\/)([0-9A-Za-z_-]{11})",
+    ]
+    for p in patterns:
+        m = re.search(p, url)
+        if m:
+            return m.group(1)
+    return None
+
+async def resolve_youtube_stream(url: str):
+    video_id = extract_video_id(url)
+    title = "YouTube Live Stream"
+
+    # 1. Try public Piped / Invidious API mirrors first to bypass Render IP 429 block
+    if video_id:
+        mirrors = [
+            f"https://pipedapi.kavin.rocks/streams/{video_id}",
+            f"https://pipedapi.adminforge.de/streams/{video_id}",
+            f"https://api.piped.projectsegfau.lt/streams/{video_id}",
+            f"https://inv.nadeko.net/api/v1/videos/{video_id}",
+            f"https://invidious.nerdvpn.de/api/v1/videos/{video_id}",
+        ]
+        async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+            for m_url in mirrors:
+                try:
+                    r = await client.get(m_url)
+                    if r.status_code == 200:
+                        data = r.json()
+                        if "audioStreams" in data and data["audioStreams"]:
+                            title = data.get("title", title)
+                            streams = sorted(data["audioStreams"], key=lambda x: x.get("bitrate", 0), reverse=True)
+                            stream_url = streams[0].get("url")
+                            if stream_url:
+                                return title, stream_url, None
+                        elif "hls" in data and data["hls"]:
+                            title = data.get("title", title)
+                            return title, data["hls"], None
+                        elif "adaptiveFormats" in data:
+                            title = data.get("title", title)
+                            aud = [f for f in data["adaptiveFormats"] if "audio" in f.get("type", "")]
+                            if aud and aud[0].get("url"):
+                                return title, aud[0]["url"], None
+                        elif data.get("hlsUrl"):
+                            title = data.get("title", title)
+                            return title, data["hlsUrl"], None
+                except Exception:
+                    continue
+
+    # 2. Fallback to yt-dlp with tv_embedded & ios clients (avoids webpage 429)
+    client_modes = [
+        "youtube:player_client=tv_embedded,mediaconnect",
+        "youtube:player_client=ios,android_vr",
+    ]
+    last_err = ""
+    for c_arg in client_modes:
+        cmd_info = [
+            "yt-dlp",
+            "--no-playlist",
+            "--no-check-certificates",
+            "--extractor-args", c_arg,
+            "-f", "bestaudio/best",
+            "--get-title",
+            "--get-url",
+            url
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd_info,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await proc.communicate()
+        lines = [l.strip() for l in stdout.decode("utf-8", errors="ignore").splitlines() if l.strip()]
+        if len(lines) >= 2:
+            return lines[0], lines[1], None
+        last_err = stderr.decode("utf-8", errors="ignore")[:250]
+
+    return None, None, last_err
 
 async def transcribe_chunk_sarvam(wav_path: str) -> str:
     if not SARVAM_API_KEY:
@@ -116,7 +197,7 @@ async def transcribe_audio_file(wav_path: str, engine: str) -> str:
 
 @app.get("/")
 def root():
-    return {"status": "ok", "service": "Khadi-Pai Realtime Engine"}
+    return {"status": "ok", "service": "Khadi-Pai Realtime Engine v2"}
 
 @app.get("/api/audio/{filename}")
 def get_audio(filename: str):
@@ -137,37 +218,13 @@ async def youtube_stream(req: YoutubeStreamRequest):
         session_dir = os.path.join(TEMP_AUDIO_DIR, session_id)
         os.makedirs(session_dir, exist_ok=True)
 
-        # 1. Get video title and direct audio stream URL using yt-dlp
-        try:
-            cmd_info = [
-                "yt-dlp",
-                "--no-playlist",
-                "--extractor-args", "youtube:player_client=android,web",
-                "-f", "bestaudio/best",
-                "--get-title",
-                "--get-url",
-                req.url
-            ]
-            proc = await asyncio.create_subprocess_exec(
-                *cmd_info,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            stdout, stderr = await proc.communicate()
-            lines = [l.strip() for l in stdout.decode("utf-8", errors="ignore").splitlines() if l.strip()]
-            if len(lines) < 2:
-                err_msg = stderr.decode("utf-8", errors="ignore")[:250]
-                yield f"data: {json.dumps({'error': f'YouTube stream blocked or invalid URL: {err_msg}'})}\n\n"
-                return
-
-            video_title = lines[0]
-            stream_url = lines[1]
-            yield f"data: {json.dumps({'title': video_title, 'status': 'Streaming live audio...'})}\n\n"
-        except Exception as e:
-            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+        video_title, stream_url, err_msg = await resolve_youtube_stream(req.url)
+        if not stream_url:
+            yield f"data: {json.dumps({'error': f'YouTube ने Render सर्वर IP पर सीधा लिंक ब्लॉक किया है (429)। कृपया ऊपर "टैब ऑडियो (लाइव)" बटन दबाकर YouTube टैब चुनें, या थोड़ी देर बाद प्रयास करें। ({err_msg})'})}\n\n"
             return
 
-        # 2. Slice incoming stream into 4-second 16kHz mono WAV segments in real-time
+        yield f"data: {json.dumps({'title': video_title, 'status': 'Streaming live audio...'})}\n\n"
+
         segment_pattern = os.path.join(session_dir, "chunk_%04d.wav")
         ffmpeg_cmd = [
             FFMPEG_EXE,
@@ -197,9 +254,7 @@ async def youtube_stream(req: YoutubeStreamRequest):
                 current_chunk = os.path.join(session_dir, f"chunk_{chunk_idx:04d}.wav")
                 next_chunk = os.path.join(session_dir, f"chunk_{chunk_idx + 1:04d}.wav")
 
-                # Wait until next chunk starts (meaning current chunk is completely written) or ffmpeg finishes
                 if os.path.exists(next_chunk) or (ffmpeg_proc.returncode is not None and os.path.exists(current_chunk)):
-                    # Copy chunk to public temp audio so browser can also play it
                     pub_name = f"{session_id}_{chunk_idx:04d}.wav"
                     pub_path = os.path.join(TEMP_AUDIO_DIR, pub_name)
                     shutil.copy2(current_chunk, pub_path)
