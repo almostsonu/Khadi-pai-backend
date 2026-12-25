@@ -4,3 +4,4 @@ websockets
 httpx
 yt-dlp
 python-multipart
+imageio-ffmpeg

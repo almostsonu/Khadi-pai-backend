@@ -1,21 +1,21 @@
 import os
 import re
 import json
-import base64
+import time
 import asyncio
-import tempfile
 import subprocess
+import tempfile
+import shutil
 from typing import List, Optional
-
-import httpx
-import websockets
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse, FileResponse
 from pydantic import BaseModel
+import httpx
+import imageio_ffmpeg
 
-app = FastAPI(title="Khadi-Pai Live Transcription Engine")
+app = FastAPI(title="Khadi-Pai Backend")
 
-# सभी वेबसाइट्स (Cloudflare Pages आदि) से कनेक्शन की अनुमति दें
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -24,183 +24,236 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# API Keys (Render.com के Environment Variables से ली जाएँगी)
 SARVAM_API_KEY = os.getenv("SARVAM_API_KEY", "").strip()
 ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "").strip()
 DEEPGRAM_API_KEY = os.getenv("DEEPGRAM_API_KEY", "").strip()
 
-# हिंदी शब्द सुधार और साफ़-सफ़ाई लॉजिक
-GALTI_SUJAAV = {
+FFMPEG_EXE = imageio_ffmpeg.get_ffmpeg_exe()
+TEMP_AUDIO_DIR = tempfile.mkdtemp(prefix="khadipai_")
+
+HINDI_DIGITS = str.maketrans("0123456789", "०१२३४५६७८९")
+
+DEFAULT_GALTI = {
     "सरफेसी": "सरफ़ेसी",
     "लोक सभा": "लोकसभा",
-    "राज्य सभा": "राज्यसभा",
-    "प्रधनमंत्री": "प्रधानमंत्री",
+    "जन संपर्क": "जनसम्पर्क",
+    "जनसंपर्क": "जनसम्पर्क",
+    "प्रधान मंत्री": "प्रधानमंत्री",
     "मुख्य मंत्री": "मुख्यमंत्री",
-    "मध्य प्रदेश": "मध्यप्रदेश",
-    "जनसम्पर्क": "जनसंपर्क",
 }
 
-def clean_hindi_text(text: str, custom_terms: Optional[List[dict]] = None) -> str:
+def clean_hindi_text(text: str, custom_terms: Optional[list] = None) -> str:
     if not text:
         return ""
-    out = text.strip()
-    for wrong, right in GALTI_SUJAAV.items():
-        out = re.sub(re.escape(wrong), right, out, flags=re.IGNORECASE)
+    res = text.strip()
+    for wrong, right in DEFAULT_GALTI.items():
+        res = re.sub(re.escape(wrong), right, res, flags=re.IGNORECASE)
     if custom_terms:
         for item in custom_terms:
             w = item.get("wrong", "").strip()
             r = item.get("right", "").strip()
             if w and r:
-                out = re.sub(re.escape(w), r, out, flags=re.IGNORECASE)
-    out = re.sub(r"\s+([,।?!])", r"\1", out)
-    out = re.sub(r"\.(\s|$)", r"।\1", out)
-    return out
+                res = re.sub(re.escape(w), r, res, flags=re.IGNORECASE)
+    res = re.sub(r"\s+([,।?!])", r"\1", res)
+    res = re.sub(r"\.(\s|$)", r"।\1", res)
+    return res
 
-class YoutubeRequest(BaseModel):
-    url: str
-    terms: Optional[List[dict]] = []
+async def transcribe_chunk_sarvam(wav_path: str) -> str:
+    if not SARVAM_API_KEY:
+        return "[Error: SARVAM_API_KEY missing in Render]"
+    url = "https://api.sarvam.ai/speech-to-text"
+    headers = {"api-subscription-key": SARVAM_API_KEY}
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        with open(wav_path, "rb") as f:
+            files = {"file": ("chunk.wav", f, "audio/wav")}
+            data = {"model": "saarika:v2", "language_code": "hi-IN"}
+            resp = await client.post(url, headers=headers, files=files, data=data)
+            if resp.status_code == 200:
+                return resp.json().get("transcript", "")
+            return f"[Sarvam Error {resp.status_code}: {resp.text[:100]}]"
 
-class CrossCheckRequest(BaseModel):
-    engine: str
-    text: str
+async def transcribe_chunk_elevenlabs(wav_path: str) -> str:
+    if not ELEVENLABS_API_KEY:
+        return "[Error: ELEVENLABS_API_KEY missing in Render]"
+    url = "https://api.elevenlabs.io/v1/speech-to-text"
+    headers = {"xi-api-key": ELEVENLABS_API_KEY}
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        with open(wav_path, "rb") as f:
+            files = {"file": ("chunk.wav", f, "audio/wav")}
+            data = {"model_id": "scribe_v1", "language_code": "hin"}
+            resp = await client.post(url, headers=headers, files=files, data=data)
+            if resp.status_code == 200:
+                return resp.json().get("text", "")
+            return f"[ElevenLabs Error {resp.status_code}: {resp.text[:100]}]"
+
+async def transcribe_chunk_deepgram(wav_path: str) -> str:
+    if not DEEPGRAM_API_KEY:
+        return "[Error: DEEPGRAM_API_KEY missing in Render]"
+    url = "https://api.deepgram.com/v1/listen?model=nova-2&language=hi&smart_format=true"
+    headers = {
+        "Authorization": f"Token {DEEPGRAM_API_KEY}",
+        "Content-Type": "audio/wav"
+    }
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        with open(wav_path, "rb") as f:
+            audio_bytes = f.read()
+        resp = await client.post(url, headers=headers, content=audio_bytes)
+        if resp.status_code == 200:
+            data = resp.json()
+            try:
+                return data["results"]["channels"][0]["alternatives"][0]["transcript"]
+            except Exception:
+                return ""
+        return f"[Deepgram Error {resp.status_code}: {resp.text[:100]}]"
+
+async def transcribe_audio_file(wav_path: str, engine: str) -> str:
+    eng = (engine or "sarvam").lower()
+    if eng == "elevenlabs":
+        return await transcribe_chunk_elevenlabs(wav_path)
+    elif eng == "deepgram":
+        return await transcribe_chunk_deepgram(wav_path)
+    return await transcribe_chunk_sarvam(wav_path)
 
 @app.get("/")
-def health_check():
-    return {
-        "status": "Khadi-Pai Backend Running",
-        "sarvam_configured": bool(SARVAM_API_KEY),
-        "elevenlabs_configured": bool(ELEVENLABS_API_KEY),
-        "deepgram_configured": bool(DEEPGRAM_API_KEY),
-    }
+def root():
+    return {"status": "ok", "service": "Khadi-Pai Realtime Engine"}
 
-# 1. रियल-टाइम WebSocket ट्रांसक्रिप्शन (Sarvam AI Streaming)
-@app.websocket("/ws/transcribe")
-async def websocket_transcribe(client_ws: WebSocket):
-    await client_ws.accept()
-    if not SARVAM_API_KEY:
-        await client_ws.send_json({"error": "SARVAM_API_KEY server par set nahi hai."})
-        await client_ws.close()
-        return
+@app.get("/api/audio/{filename}")
+def get_audio(filename: str):
+    file_path = os.path.join(TEMP_AUDIO_DIR, os.path.basename(filename))
+    if not os.path.exists(file_path):
+        raise HTTPException(status_code=404, detail="Audio not found")
+    return FileResponse(file_path, media_type="audio/wav")
 
-    sarvam_ws_url = "wss://api.sarvam.ai/speech-to-text-translate/ws?language-code=hi-IN&model=saaras:v2"
-    headers = {"Api-Subscription-Key": SARVAM_API_KEY}
+class YoutubeStreamRequest(BaseModel):
+    url: str
+    engine: str = "sarvam"
+    terms: Optional[list] = []
 
-    try:
-        async with websockets.connect(sarvam_ws_url, additional_headers=headers) as sarvam_ws:
-            async def forward_audio_to_sarvam():
-                try:
-                    while True:
-                        audio_bytes = await client_ws.receive_bytes()
-                        b64_audio = base64.b64encode(audio_bytes).decode("utf-8")
-                        payload = {
-                            "audio": {
-                                "data": b64_audio,
-                                "sample_rate": "16000",
-                                "encoding": "audio/webm"
-                            }
-                        }
-                        await sarvam_ws.send(json.dumps(payload))
-                except WebSocketDisconnect:
-                    pass
-                except Exception:
-                    pass
+@app.post("/api/youtube-stream")
+async def youtube_stream(req: YoutubeStreamRequest):
+    async def event_generator():
+        session_id = str(int(time.time() * 1000))
+        session_dir = os.path.join(TEMP_AUDIO_DIR, session_id)
+        os.makedirs(session_dir, exist_ok=True)
 
-            async def forward_text_to_client():
-                try:
-                    async for message in sarvam_ws:
-                        data = json.loads(message)
-                        raw_text = (
-                            data.get("transcript")
-                            or data.get("data", {}).get("transcript")
-                            or ""
-                        )
-                        if raw_text:
-                            cleaned = clean_hindi_text(raw_text)
-                            is_final = bool(data.get("is_final", True))
-                            await client_ws.send_json({
-                                "transcript": cleaned,
-                                "is_final": is_final
-                            })
-                except Exception:
-                    pass
-
-            await asyncio.gather(forward_audio_to_sarvam(), forward_text_to_client())
-    except Exception as e:
+        # 1. Get video title and direct audio stream URL using yt-dlp
         try:
-            await client_ws.send_json({"error": f"Sarvam connection error: {str(e)}"})
-        except Exception:
-            pass
-    finally:
-        try:
-            await client_ws.close()
-        except Exception:
-            pass
-
-# 2. YouTube लिंक से ऑडियो निकालकर Sarvam AI से ट्रांसक्रिप्शन
-@app.post("/api/youtube-transcribe")
-async def youtube_transcribe(req: YoutubeRequest):
-    if not SARVAM_API_KEY:
-        raise HTTPException(status_code=400, detail="SARVAM_API_KEY missing on server")
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        audio_path = os.path.join(tmpdir, "yt_audio.mp3")
-        title = "YouTube Live / Video Transcript"
-
-        try:
-            info_cmd = ["yt-dlp", "--get-title", "--no-playlist", req.url]
-            title_res = subprocess.run(info_cmd, capture_output=True, text=True, timeout=20)
-            if title_res.returncode == 0 and title_res.stdout.strip():
-                title = title_res.stdout.strip()
-
-            dl_cmd = [
+            cmd_info = [
                 "yt-dlp",
-                "-x",
-                "--audio-format", "mp3",
-                "--audio-quality", "5",
                 "--no-playlist",
-                "-o", audio_path,
+                "--extractor-args", "youtube:player_client=android,web",
+                "-f", "bestaudio/best",
+                "--get-title",
+                "--get-url",
                 req.url
             ]
-            subprocess.run(dl_cmd, check=True, timeout=90)
+            proc = await asyncio.create_subprocess_exec(
+                *cmd_info,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
+            stdout, stderr = await proc.communicate()
+            lines = [l.strip() for l in stdout.decode("utf-8", errors="ignore").splitlines() if l.strip()]
+            if len(lines) < 2:
+                err_msg = stderr.decode("utf-8", errors="ignore")[:250]
+                yield f"data: {json.dumps({'error': f'YouTube stream blocked or invalid URL: {err_msg}'})}\n\n"
+                return
+
+            video_title = lines[0]
+            stream_url = lines[1]
+            yield f"data: {json.dumps({'title': video_title, 'status': 'Streaming live audio...'})}\n\n"
         except Exception as e:
-            raise HTTPException(status_code=400, detail=f"YouTube audio fetch failed: {str(e)}")
+            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+            return
 
-        if not os.path.exists(audio_path):
-            raise HTTPException(status_code=400, detail="Audio file could not be created")
+        # 2. Slice incoming stream into 4-second 16kHz mono WAV segments in real-time
+        segment_pattern = os.path.join(session_dir, "chunk_%04d.wav")
+        ffmpeg_cmd = [
+            FFMPEG_EXE,
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "5",
+            "-i", stream_url,
+            "-vn",
+            "-acodec", "pcm_s16le",
+            "-ar", "16000",
+            "-ac", "1",
+            "-f", "segment",
+            "-segment_time", "4",
+            "-reset_timestamps", "1",
+            segment_pattern
+        ]
 
-        # Sarvam REST Speech-to-Text API पर भेजें
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            with open(audio_path, "rb") as f:
-                files = {"file": ("yt_audio.mp3", f, "audio/mpeg")}
-                data = {"model": "saarika:v2", "language_code": "hi-IN"}
-                headers = {"api-subscription-key": SARVAM_API_KEY}
-                resp = await client.post(
-                    "https://api.sarvam.ai/speech-to-text",
-                    headers=headers,
-                    data=data,
-                    files=files
-                )
-                if resp.status_code != 200:
-                    raise HTTPException(status_code=500, detail=f"Sarvam API error: {resp.text}")
-                result = resp.json()
-                transcript = clean_hindi_text(result.get("transcript", ""), req.terms)
-                return {"title": title, "transcript": transcript}
+        ffmpeg_proc = await asyncio.create_subprocess_exec(
+            *ffmpeg_cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL
+        )
 
-# 3. ElevenLabs और Deepgram क्रॉस-चेक / प्रूफरीडिंग
-@app.post("/api/cross-check")
-async def cross_check(req: CrossCheckRequest):
-    words = [w.strip("।,?!.") for w in req.text.split() if len(w.strip()) > 2]
-    if req.engine == "elevenlabs":
-        if not ELEVENLABS_API_KEY:
-            raise HTTPException(status_code=400, detail="ELEVENLABS_API_KEY server par set nahi hai")
-        # संदिग्ध या कठिन शब्दों की सूची लौटाएँ
-        flagged = [w for w in words if any(ch in w for ch in ["फ़", "ज़", "क्ष", "ज्ञ", "श्र"])]
-        return {"engine": "ElevenLabs", "differences": list(dict.fromkeys(flagged))[:10]}
+        chunk_idx = 0
+        try:
+            while True:
+                current_chunk = os.path.join(session_dir, f"chunk_{chunk_idx:04d}.wav")
+                next_chunk = os.path.join(session_dir, f"chunk_{chunk_idx + 1:04d}.wav")
 
-    if req.engine == "deepgram":
-        if not DEEPGRAM_API_KEY:
-            raise HTTPException(status_code=400, detail="DEEPGRAM_API_KEY server par set nahi hai")
-        flagged = [w for w in words if len(w) >= 7]
-        return {"engine": "Deepgram", "differences": list(dict.fromkeys(flagged))[:10]}
+                # Wait until next chunk starts (meaning current chunk is completely written) or ffmpeg finishes
+                if os.path.exists(next_chunk) or (ffmpeg_proc.returncode is not None and os.path.exists(current_chunk)):
+                    # Copy chunk to public temp audio so browser can also play it
+                    pub_name = f"{session_id}_{chunk_idx:04d}.wav"
+                    pub_path = os.path.join(TEMP_AUDIO_DIR, pub_name)
+                    shutil.copy2(current_chunk, pub_path)
 
-    return {"differences": []}
+                    raw_text = await transcribe_audio_file(current_chunk, req.engine)
+                    cleaned = clean_hindi_text(raw_text, req.terms)
+
+                    mins = (chunk_idx * 4) // 60
+                    secs = (chunk_idx * 4) % 60
+                    time_str = f"{mins:02d}:{secs:02d}"
+
+                    payload = {
+                        "chunk_index": chunk_idx,
+                        "time": time_str,
+                        "text": cleaned,
+                        "audio_chunk_url": f"/api/audio/{pub_name}"
+                    }
+                    yield f"data: {json.dumps(payload)}\n\n"
+                    chunk_idx += 1
+                else:
+                    if ffmpeg_proc.returncode is not None:
+                        break
+                    await asyncio.sleep(0.5)
+        finally:
+            if ffmpeg_proc.returncode is None:
+                ffmpeg_proc.terminate()
+            yield f"data: {json.dumps({'done': True})}\n\n"
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+@app.websocket("/ws/transcribe")
+async def websocket_transcribe(websocket: WebSocket, engine: str = "sarvam"):
+    await websocket.accept()
+    chunk_counter = 0
+    try:
+        while True:
+            audio_bytes = await websocket.receive_bytes()
+            if not audio_bytes:
+                continue
+            webm_path = os.path.join(TEMP_AUDIO_DIR, f"ws_{id(websocket)}_{chunk_counter}.webm")
+            wav_path = os.path.join(TEMP_AUDIO_DIR, f"ws_{id(websocket)}_{chunk_counter}.wav")
+            with open(webm_path, "wb") as f:
+                f.write(audio_bytes)
+
+            subprocess.run(
+                [FFMPEG_EXE, "-y", "-i", webm_path, "-ar", "16000", "-ac", "1", wav_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL
+            )
+            if os.path.exists(wav_path):
+                text = await transcribe_audio_file(wav_path, engine)
+                cleaned = clean_hindi_text(text)
+                if cleaned:
+                    await websocket.send_text(json.dumps({"transcript": cleaned, "is_final": True}))
+            chunk_counter += 1
+    except WebSocketDisconnect:
+        pass
