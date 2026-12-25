@@ -1,0 +1,6 @@
+fastapi
+uvicorn[standard]
+websockets
+httpx
+yt-dlp
+python-multipart
